@@ -1,0 +1,11 @@
+[project]
+name = "gitlab-backup"
+version = "0.1.0"
+description = "Backs up a GitLab group: repositories, merge requests, issues and settings"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-gitlab==4.13.0",
+    "python-dotenv==1.0.1",
+    "rich==13.9.4",
+]

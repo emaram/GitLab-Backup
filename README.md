@@ -27,7 +27,7 @@ Both source and target can be the same GitLab instance (different group paths), 
 
 - **Python 3.10+**
 - **Git** (CLI, must be on `PATH`)
-- **GitLab personal access token** with scopes: `api`, `read_repository`
+- **GitLab personal access token** with scopes: `read_api`, `read_repository` (restoring needs a separate token with `api`)
   - Create at: GitLab → Preferences → Access tokens
 
 ---
@@ -59,7 +59,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | Variable | Required | Description |
 |---|---|---|
 | `GITLAB_URL` | No | GitLab instance URL (default: `https://gitlab.com`) |
-| `GITLAB_TOKEN` | Yes | Personal access token with `api` scope |
+| `GITLAB_TOKEN` | Yes | Personal access token with `read_api` and `read_repository` scopes |
 | `GITLAB_GROUP` | Yes | Top-level group path to back up (e.g. `my-org` or `my-org/subgroup`) |
 | `BACKUP_DIR` | No | Local directory for snapshots (default: `./backups`) |
 | `BACKUP_WORKERS` | No | Parallel project workers (default: `4`) |
@@ -410,4 +410,4 @@ CMD ["backup.py"]
 - **`.env` is listed in `.gitignore`** and will not be committed. Keep it that way.
 - **`.env` is listed in `.dockerignore`** and will never be baked into a Docker image layer.
 - CI/CD masked variable values and webhook secrets are redacted in the backup JSON before saving to disk.
-- The GitLab token is embedded in git clone URLs temporarily in memory but is never written to disk in plaintext.
+- The backup passes the GitLab token to git through the environment, so it is not saved in the mirrored repositories. Restoring puts it in the push URL, which is not saved but shows in the process list while a push runs.
