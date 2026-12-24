@@ -5,6 +5,7 @@ Backs up groups, subgroups, projects (repos + metadata) from a GitLab SaaS insta
 """
 
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -66,8 +67,45 @@ def obj_to_dict(obj):
         return dict(obj.attributes)
 
 
-def git_mirror_clone(clone_url_with_token: str, dest: Path, dry_run: bool) -> bool:
-    """Clone or update a bare mirror of a repository."""
+def short_error(e) -> str:
+    """One-line error. GitLab's 5xx responses are whole HTML pages, so keep only the code."""
+    code = getattr(e, "response_code", None)
+    text = " ".join(str(e).split())
+    if "<html" in text.lower() or "<!doctype" in text.lower():
+        text = f"{code}: GitLab server error page" if code else "server error page"
+    return text[:300]
+
+
+GIT_ATTEMPTS = 3
+GIT_RETRY_WAIT = 15  # seconds, doubled after each failed attempt
+
+
+def git_auth_env(base_url: str, token: str) -> dict:
+    """Environment that signs git in to base_url for one command.
+
+    A token in the clone URL, or set with `git clone -c`, is saved in the mirror's config file and
+    shows in the process list. Settings passed through GIT_CONFIG_* are neither (git 2.31+)."""
+    basic = base64.b64encode(f"oauth2:{token}".encode()).decode()
+    return {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",  # fail on a bad token instead of asking for a password
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"http.{base_url.rstrip('/')}/.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+    }
+
+
+def git_mirror_clone(clone_url: str, dest: Path, dry_run: bool, env: dict) -> bool:
+    """Clone or update a bare mirror of a repository, retrying a few times."""
+    for attempt in range(1, GIT_ATTEMPTS + 1):
+        if _git_mirror_clone_once(clone_url, dest, dry_run, env):
+            return True
+        if attempt < GIT_ATTEMPTS:
+            time.sleep(GIT_RETRY_WAIT * 2 ** (attempt - 1))
+    return False
+
+
+def _git_mirror_clone_once(clone_url: str, dest: Path, dry_run: bool, env: dict) -> bool:
     if dry_run:
         console.print(f"  [dim][dry-run] Would clone {dest}[/]")
         return True
@@ -76,12 +114,12 @@ def git_mirror_clone(clone_url_with_token: str, dest: Path, dry_run: bool) -> bo
         # Already cloned — fetch updates
         result = subprocess.run(
             ["git", "remote", "update", "--prune"],
-            cwd=dest, capture_output=True, text=True
+            cwd=dest, capture_output=True, text=True, env=env
         )
     else:
         result = subprocess.run(
-            ["git", "clone", "--mirror", clone_url_with_token, str(dest)],
-            capture_output=True, text=True
+            ["git", "clone", "--mirror", clone_url, str(dest)],
+            capture_output=True, text=True, env=env
         )
     if result.returncode != 0:
         console.print(f"  [red]git error:[/] {result.stderr.strip()}")
@@ -139,13 +177,13 @@ def fetch_with_retry(fn, retries=5, backoff=10):
 def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
     """Backup a single project. Returns a result dict."""
     start = time.time()
-    result = {"path": project_stub.path_with_namespace, "status": "ok", "errors": []}
+    result = {"path": project_stub.path_with_namespace, "status": "ok", "errors": [], "skipped": []}
 
     try:
         project = gl.projects.get(project_stub.id)
     except Exception as e:
         result["status"] = "error"
-        result["errors"].append(f"Could not fetch project: {e}")
+        result["errors"].append(f"Could not fetch project: {short_error(e)}")
         return result
 
     # Determine local directory path mirroring the namespace
@@ -159,12 +197,10 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
         safe_json_dump(proj_dir / "project_meta.json", meta)
 
     # 2. Git repository (mirror clone)
-    token = cfg["token"]
     parsed_url = cfg["url"].rstrip("/")
     clone_url = f"{parsed_url}/{project.path_with_namespace}.git"
-    auth_url = clone_url.replace("https://", f"https://oauth2:{token}@")
     repo_dir = proj_dir / "repo.git"
-    ok = git_mirror_clone(auth_url, repo_dir, cfg["dry_run"])
+    ok = git_mirror_clone(clone_url, repo_dir, cfg["dry_run"], git_auth_env(cfg["url"], cfg["token"]))
     if not ok:
         result["errors"].append("git clone/fetch failed")
 
@@ -179,7 +215,7 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
                 safe_json_dump(proj_dir / filename, data)
             return data
         except Exception as e:
-            result["errors"].append(f"{filename}: {e}")
+            result["errors"].append(f"{filename}: {short_error(e)}")
             return []
 
     # 3. Merge requests + notes
@@ -194,7 +230,7 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
                 mr_dict["_notes"] = notes
                 full_mrs.append(mr_dict)
             except Exception as e:
-                result["errors"].append(f"MR {mr_data.get('iid')}: {e}")
+                result["errors"].append(f"MR {mr_data.get('iid')}: {short_error(e)}")
                 full_mrs.append(mr_data)
         safe_json_dump(proj_dir / "merge_requests.json", full_mrs)
 
@@ -210,7 +246,7 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
                 issue_dict["_notes"] = notes
                 full_issues.append(issue_dict)
             except Exception as e:
-                result["errors"].append(f"Issue {issue_data.get('iid')}: {e}")
+                result["errors"].append(f"Issue {issue_data.get('iid')}: {short_error(e)}")
                 full_issues.append(issue_data)
         safe_json_dump(proj_dir / "issues.json", full_issues)
 
@@ -250,7 +286,7 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
         if not cfg["dry_run"]:
             safe_json_dump(proj_dir / "pipelines.json", [obj_to_dict(p) for p in pipelines])
     except Exception as e:
-        result["errors"].append(f"pipelines.json: {e}")
+        result["errors"].append(f"pipelines.json: {short_error(e)}")
 
     # 14. CI/CD Variables (names only; masked values are unreadable via API)
     try:
@@ -264,7 +300,13 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
         if not cfg["dry_run"]:
             safe_json_dump(proj_dir / "variables.json", var_data)
     except Exception as e:
-        result["errors"].append(f"variables.json: {e}")
+        # GitLab refuses variables for archived projects and ones being deleted, even to an
+        # Owner. Nothing here can fix that, so list it without failing the run.
+        inactive = getattr(project, "archived", False) or getattr(project, "marked_for_deletion_on", None)
+        if getattr(e, "response_code", None) == 403 and inactive:
+            result["skipped"].append("variables.json: not available for archived projects or ones being deleted")
+        else:
+            result["errors"].append(f"variables.json: {short_error(e)}")
 
     # 15. Webhooks (secrets redacted)
     try:
@@ -278,7 +320,7 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
         if not cfg["dry_run"]:
             safe_json_dump(proj_dir / "webhooks.json", hook_data)
     except Exception as e:
-        result["errors"].append(f"webhooks.json: {e}")
+        result["errors"].append(f"webhooks.json: {short_error(e)}")
 
     # Clean up temp files
     for tmp in proj_dir.glob("_tmp_*.json"):
@@ -327,6 +369,8 @@ def write_logs(snapshot_dir: Path, log: dict):
         f"Merge requests:     {log['totals']['merge_requests']}",
         f"Issues:             {log['totals']['issues']}",
         f"Errors:             {log['totals']['errors']}",
+        f"Partial:            {log['totals']['partial']}",
+        f"Without variables:  {log['totals']['skipped']} (archived or being deleted)",
         "",
         "─" * 60,
         "Groups:",
@@ -340,6 +384,8 @@ def write_logs(snapshot_dir: Path, log: dict):
         summary_lines.append(f"  [{status_icon:7s}] {p['path']} ({p.get('duration_seconds', 0)}s)")
         for err in p.get("errors", []):
             summary_lines.append(f"           ! {err}")
+        for note in p.get("skipped", []):
+            summary_lines.append(f"           - {note}")
 
     summary_text = "\n".join(summary_lines)
     (snapshot_dir / "backup_summary.txt").write_text(summary_text, encoding="utf-8")
@@ -374,7 +420,8 @@ def main():
         snapshot_dir.mkdir(parents=True, exist_ok=True)
     console.print(f"Snapshot dir: [green]{snapshot_dir}[/]\n")
 
-    gl = gitlab.Gitlab(cfg["url"], private_token=cfg["token"])
+    gl = gitlab.Gitlab(cfg["url"], private_token=cfg["token"],
+                       retry_transient_errors=True)  # 5xx and dropped connections, with backoff
     gl.auth()
 
     # Discovery
@@ -466,6 +513,8 @@ def main():
             "merge_requests": total_mrs,
             "issues": total_issues,
             "errors": sum(1 for r in project_results if r["status"] == "error"),
+            "partial": sum(1 for r in project_results if r["status"] == "partial"),
+            "skipped": sum(1 for r in project_results if r.get("skipped")),
         },
     }
 
@@ -485,12 +534,19 @@ def main():
     table.add_row("Merge Requests", str(total_mrs))
     table.add_row("Issues", str(total_issues))
     table.add_row("Errors", str(log["totals"]["errors"]))
+    table.add_row("Partial", str(log["totals"]["partial"]))
+    table.add_row("Without variables", str(log["totals"]["skipped"]))
     console.print(table)
 
     if not cfg["dry_run"]:
         console.print(f"\nLogs saved to [green]{snapshot_dir}[/]")
 
-    sys.exit(0 if log["totals"]["errors"] == 0 else 1)
+    # Last, so a log tail in an alert shows what is missing.
+    incomplete = [r for r in project_results if r["status"] != "ok"]
+    for r in incomplete:
+        console.print(f"INCOMPLETE {r['path']}: {'; '.join(r['errors'][:2])}", soft_wrap=True, markup=False)
+
+    sys.exit(1 if incomplete else 0)
 
 
 if __name__ == "__main__":
