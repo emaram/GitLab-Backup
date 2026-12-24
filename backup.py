@@ -5,6 +5,7 @@ Backs up groups, subgroups, projects (repos + metadata) from a GitLab SaaS insta
 """
 
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -79,17 +80,32 @@ GIT_ATTEMPTS = 3
 GIT_RETRY_WAIT = 15  # seconds, doubled after each failed attempt
 
 
-def git_mirror_clone(clone_url_with_token: str, dest: Path, dry_run: bool) -> bool:
+def git_auth_env(base_url: str, token: str) -> dict:
+    """Environment that signs git in to base_url for one command.
+
+    A token in the clone URL, or set with `git clone -c`, is saved in the mirror's config file and
+    shows in the process list. Settings passed through GIT_CONFIG_* are neither (git 2.31+)."""
+    basic = base64.b64encode(f"oauth2:{token}".encode()).decode()
+    return {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",  # fail on a bad token instead of asking for a password
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"http.{base_url.rstrip('/')}/.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+    }
+
+
+def git_mirror_clone(clone_url: str, dest: Path, dry_run: bool, env: dict) -> bool:
     """Clone or update a bare mirror of a repository, retrying a few times."""
     for attempt in range(1, GIT_ATTEMPTS + 1):
-        if _git_mirror_clone_once(clone_url_with_token, dest, dry_run):
+        if _git_mirror_clone_once(clone_url, dest, dry_run, env):
             return True
         if attempt < GIT_ATTEMPTS:
             time.sleep(GIT_RETRY_WAIT * 2 ** (attempt - 1))
     return False
 
 
-def _git_mirror_clone_once(clone_url_with_token: str, dest: Path, dry_run: bool) -> bool:
+def _git_mirror_clone_once(clone_url: str, dest: Path, dry_run: bool, env: dict) -> bool:
     if dry_run:
         console.print(f"  [dim][dry-run] Would clone {dest}[/]")
         return True
@@ -98,12 +114,12 @@ def _git_mirror_clone_once(clone_url_with_token: str, dest: Path, dry_run: bool)
         # Already cloned — fetch updates
         result = subprocess.run(
             ["git", "remote", "update", "--prune"],
-            cwd=dest, capture_output=True, text=True
+            cwd=dest, capture_output=True, text=True, env=env
         )
     else:
         result = subprocess.run(
-            ["git", "clone", "--mirror", clone_url_with_token, str(dest)],
-            capture_output=True, text=True
+            ["git", "clone", "--mirror", clone_url, str(dest)],
+            capture_output=True, text=True, env=env
         )
     if result.returncode != 0:
         console.print(f"  [red]git error:[/] {result.stderr.strip()}")
@@ -181,12 +197,10 @@ def backup_project(gl, project_stub, cfg: dict, snapshot_dir: Path) -> dict:
         safe_json_dump(proj_dir / "project_meta.json", meta)
 
     # 2. Git repository (mirror clone)
-    token = cfg["token"]
     parsed_url = cfg["url"].rstrip("/")
     clone_url = f"{parsed_url}/{project.path_with_namespace}.git"
-    auth_url = clone_url.replace("https://", f"https://oauth2:{token}@")
     repo_dir = proj_dir / "repo.git"
-    ok = git_mirror_clone(auth_url, repo_dir, cfg["dry_run"])
+    ok = git_mirror_clone(clone_url, repo_dir, cfg["dry_run"], git_auth_env(cfg["url"], cfg["token"]))
     if not ok:
         result["errors"].append("git clone/fetch failed")
 
